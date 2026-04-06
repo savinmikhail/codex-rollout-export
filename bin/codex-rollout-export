@@ -1,0 +1,105 @@
+#!/bin/sh
+set -eu
+
+usage() {
+  cat <<'EOF' >&2
+Usage:
+  codex-rollout-export <rollout.jsonl> [output-prefix]
+
+Examples:
+  codex-rollout-export ~/.codex/sessions/.../rollout-123.jsonl
+  codex-rollout-export ~/.codex/sessions/.../rollout-123.jsonl ./exports/incident
+
+Output:
+  <output-prefix>-full.md  - full export with developer messages and tool calls
+  <output-prefix>-chat.md  - compact export with user/assistant dialogue only
+EOF
+  exit 1
+}
+
+[ "$#" -ge 1 ] && [ "$#" -le 2 ] || usage
+
+rollout_file=$1
+
+if [ ! -f "$rollout_file" ]; then
+  echo "Rollout file not found: $rollout_file" >&2
+  exit 1
+fi
+
+if ! command -v jq >/dev/null 2>&1; then
+  echo "jq is required but not installed." >&2
+  exit 1
+fi
+
+if [ "$#" -eq 2 ]; then
+  output_prefix=$2
+else
+  rollout_basename=$(basename "$rollout_file" .jsonl)
+  output_prefix="./$rollout_basename"
+fi
+
+output_dir=$(dirname "$output_prefix")
+mkdir -p "$output_dir"
+
+full_output="${output_prefix}-full.md"
+chat_output="${output_prefix}-chat.md"
+
+jq -rs --arg rollout "$rollout_file" '
+  def text_content:
+    [ .content[]? | select(.type == "input_text" or .type == "output_text") | .text ] | join("\n\n");
+
+  def section($title; $body):
+    if ($body == null or $body == "") then empty else "## " + $title + "\n\n" + $body + "\n" end;
+
+  .[] |
+  if .type == "session_meta" then
+    section("SESSION META"; (
+      "ID: `" + .payload.id + "`\n"
+      + "Timestamp: `" + .payload.timestamp + "`\n"
+      + "CWD: `" + .payload.cwd + "`\n"
+      + "Rollout: `" + $rollout + "`"
+    ))
+  elif .type == "response_item" and .payload.type == "message" then
+    section((.payload.role | ascii_upcase); (.payload | text_content))
+  elif .type == "response_item" and .payload.type == "function_call" then
+    section(("TOOL CALL: " + .payload.name); ("```json\n" + .payload.arguments + "\n```"))
+  elif .type == "response_item" and .payload.type == "function_call_output" then
+    section("TOOL OUTPUT"; ("```text\n" + (.payload.output // "") + "\n```"))
+  elif .type == "response_item" and .payload.type == "custom_tool_call" then
+    section(("CUSTOM TOOL CALL: " + .payload.name); ("```text\n" + (.payload.input // "") + "\n```"))
+  elif .type == "response_item" and .payload.type == "custom_tool_call_output" then
+    section("CUSTOM TOOL OUTPUT"; ("```text\n" + (.payload.output // "") + "\n```"))
+  elif .type == "response_item" and .payload.type == "web_search_call" then
+    section("WEB SEARCH CALL"; ("```json\n" + (.payload | del(.type) | tojson) + "\n```"))
+  else
+    empty
+  end
+' "$rollout_file" > "$full_output"
+
+jq -rs --arg rollout "$rollout_file" '
+  def text_content:
+    [ .content[]? | select(.type == "input_text" or .type == "output_text") | .text ] | join("\n\n");
+
+  def section($title; $body):
+    if ($body == null or $body == "") then empty else "## " + $title + "\n\n" + $body + "\n" end;
+
+  .[] |
+  if .type == "session_meta" then
+    section("SESSION META"; (
+      "ID: `" + .payload.id + "`\n"
+      + "Timestamp: `" + .payload.timestamp + "`\n"
+      + "CWD: `" + .payload.cwd + "`\n"
+      + "Rollout: `" + $rollout + "`"
+    ))
+  elif .type == "response_item" and .payload.type == "message" and (.payload.role == "user" or .payload.role == "assistant") then
+    (.payload | text_content) as $text
+    | if (.payload.role == "user" and ($text | startswith("# AGENTS.md instructions for "))) then empty
+      else section((.payload.role | ascii_upcase); $text)
+      end
+  else
+    empty
+  end
+' "$rollout_file" > "$chat_output"
+
+printf 'Wrote %s\n' "$full_output"
+printf 'Wrote %s\n' "$chat_output"
